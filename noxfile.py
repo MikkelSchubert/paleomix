@@ -1,3 +1,6 @@
+import os
+import tempfile
+
 import nox
 
 nox.options.default_venv_backend = "uv|virtualenv"
@@ -70,6 +73,7 @@ def tests(session: nox.Session) -> None:
         "--last-failed",
         "--last-failed-no-failures",
         "all",
+        env={"COVERAGE_FILE": os.path.join(tempfile.gettempdir(), "coverage")},
     )
 
 
