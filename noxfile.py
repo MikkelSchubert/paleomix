@@ -1,5 +1,4 @@
 import os
-import tempfile
 
 import nox
 
@@ -73,7 +72,7 @@ def tests(session: nox.Session) -> None:
         "--last-failed",
         "--last-failed-no-failures",
         "all",
-        env={"COVERAGE_FILE": os.path.join(tempfile.gettempdir(), "coverage")},
+        env={"COVERAGE_FILE": os.path.join(session.create_tmp(), "coverage")},
     )
 
 
