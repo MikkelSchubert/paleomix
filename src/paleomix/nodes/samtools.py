@@ -249,7 +249,8 @@ class BAMToCRAMNode(CommandNode):
             [
                 "samtools",
                 "view",
-                "--cram",
+                "--output-fmt",
+                "cram,version=3.0",  # GATK does not support 3.1
                 "--write-index",
                 "--threads",
                 threads,
