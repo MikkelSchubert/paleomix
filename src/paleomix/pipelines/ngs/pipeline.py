@@ -10,13 +10,14 @@ import logging
 from collections.abc import Generator, Iterable
 from typing import Literal
 
-from paleomix.common.command import InputFile
+from paleomix.common.command import InputFile, OptionsType
 from paleomix.common.layout import Layout
 from paleomix.common.utilities import fragment
 from paleomix.node import Node
 from paleomix.nodes.bcftools import BCFMergeNode
 from paleomix.nodes.bwa import BWAAlgorithmNode, BWAIndexNode, BWAMem2IndexNode
 from paleomix.nodes.commands import (
+    CleanupBAMNode,
     FilterCollapsedBAMNode,
     FinalizeBAMNode,
     IntervalsToBedNode,
@@ -64,7 +65,8 @@ _LAYOUT = {
         "samples": {
             "{sample}": {
                 "alignments": {
-                    "{sample}.{genome}.{library}.{run}.{kind}.bam": "bam_run",
+                    "{sample}.{genome}.{library}.runs.{run}.{kind}.bam": "bam_run",
+                    "{sample}.{genome}.{library}.cleaned.{run}.{kind}.bam": "bam_clean",
                     "{sample}.{genome}.{library}.rmdup.merged.bam": "bam_rmdup_merged",
                     "{sample}.{genome}.{library}.rmdup.paired.bam": "bam_rmdup_paired",
                     "{sample}.{genome}.{library}.rmdup.paired.metrics.txt": "bam_rmdup_paired_metrics",
@@ -422,6 +424,7 @@ def map_sample_runs(args, genome, samples, _external_samples, settings):
     metadata = settings["Metadata"]
     bwa_settings = dict(settings["ReadMapping"]["BWAMem"])
     bwa_threads = args.max_threads_bwa
+    cram_on = settings["ReadMapping"]["StorageFormat"] == "cram"
 
     for sample, libraries in samples.items():
         for library, runs in libraries.items():
@@ -444,24 +447,29 @@ def map_sample_runs(args, genome, samples, _external_samples, settings):
 
                 for name, (filename_1, filename_2) in filenames.items():
                     layout = layout.update(kind=name)
-                    out_bam = layout.get("bam_run", kind=name)
-                    mapped_reads[name].append(out_bam)
+                    mapped_reads[name].append(layout["bam_clean"])
 
                     yield BWAAlgorithmNode(
                         reference=genome.filename,
                         input_file_1=filename_1,
                         input_file_2=filename_2,
-                        output_file=out_bam,
+                        output_file=layout["bam_run"],
                         # FIXME: Remove constructor option and only use -t instead?
                         algorithm=args.bwa_algorithm,
                         alt_aware=True,
-                        alt_optimize=True,
                         threads=bwa_threads,
-                        mapping_options=bwa_settings,
-                        # Options passed to 'paleomix cleanup'
-                        cleanup_options={
-                            # Add mate-score tag required by `samtools markdup`
-                            "--add-mate-score": None,
+                        options=bwa_settings,
+                    ).mark_intermediate_files()
+
+                    yield CleanupBAMNode(
+                        in_bam=layout["bam_run"],
+                        in_reference=genome.filename,
+                        out_bam=layout["bam_clean"],
+                        paired_end=filename_2 is not None,
+                        alt_optimize=True,
+                        max_threads=bwa_threads,
+                        calculate_md_tags=not cram_on,
+                        options={
                             "--rg-id": run,
                             "--rg": [
                                 "PL:" + metadata["Platform"],
@@ -491,7 +499,7 @@ def filter_pcr_duplicates(args, _genome, samples, _external_samples, settings):
     elif mode not in ("mark", "filter"):
         raise RuntimeError(f"unknown PCRDuplicates mode {mode!r}")
 
-    markdup_options = {}
+    markdup_options: OptionsType = {}
     if mode == "filter":
         markdup_options["-r"] = None
     if args.max_threads_samtools > 1:

@@ -11,10 +11,17 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable
 
-from paleomix.common.command import InputFile, OptionsType, OutputFile, ParallelCmds
+from paleomix.common.command import (
+    Executable,
+    InputFile,
+    OptionsType,
+    OutputFile,
+    ParallelCmds,
+    TempOutputFile,
+)
 from paleomix.common.fileutils import describe_files
 from paleomix.node import CommandNode, Node
-from paleomix.nodes.samtools import merge_bam_files_command
+from paleomix.nodes.samtools import SAMTOOLS_VERSION, merge_bam_files_command
 from paleomix.tools import factory
 
 
@@ -192,5 +199,69 @@ class IntervalsToBedNode(CommandNode):
                 ["ngs:intervals_to_bed", InputFile(in_intervals)],
                 stdout=OutputFile(out_bed),
             ),
+            dependencies=dependencies,
+        )
+
+
+class CleanupBAMNode(CommandNode):
+    def __init__(
+        self,
+        *,
+        in_bam: str,
+        in_reference: str,
+        out_bam: str,
+        max_threads: int = 1,
+        paired_end: bool = False,
+        alt_optimize: bool = False,
+        calculate_md_tags: bool = True,
+        options: OptionsType | None = None,
+        dependencies: Iterable[Node] = (),
+    ) -> None:
+        command = factory.new(
+            "cleanup",
+            stdin=in_bam,
+            stdout=out_bam,
+            requirements=[
+                SAMTOOLS_VERSION,
+            ],
+        )
+
+        fixed_options: OptionsType = {
+            "--fasta": InputFile(in_reference),
+            "--temp-prefix": TempOutputFile("bam_cleanup"),
+        }
+
+        min_threads = 1
+        if paired_end:
+            fixed_options["--paired-end"] = None
+            min_threads += 1
+
+        if alt_optimize:
+            fixed_options["--alt-optimize"] = None
+            command.add_extra_files(
+                [
+                    InputFile(f"{in_reference}.alt"),
+                    Executable("bwa-postalt.js"),
+                ]
+            )
+            min_threads += 1
+
+        if calculate_md_tags:
+            fixed_options["--calculate-md-tags"] = None
+            min_threads += 1
+
+        max_threads = max(min_threads, min(6, max_threads))
+        fixed_options["--max-threads"] = max_threads
+
+        command.merge_options(
+            user_options=options,
+            fixed_options=fixed_options,
+        )
+
+        CommandNode.__init__(
+            self,
+            description=f"cleaning up {in_bam!r}",
+            command=command,
+            threads=max_threads,
             dependencies=dependencies,
         )

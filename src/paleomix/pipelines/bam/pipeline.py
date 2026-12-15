@@ -5,13 +5,16 @@ from __future__ import annotations
 import logging
 import os
 from collections import defaultdict
+from collections.abc import Iterable
 
 import paleomix
 import paleomix.common.logging
 import paleomix.node
+from paleomix.common.command import OptionsType
 from paleomix.common.fileutils import prune_empty_dirs, swap_ext
 from paleomix.common.layout import Layout
 from paleomix.common.yaml import YAMLError
+from paleomix.node import Node
 from paleomix.nodegraph import CleanupStrategy
 from paleomix.nodes.adapterremoval import AdapterRemoval2Node, AdapterRemoval3Node
 from paleomix.nodes.bowtie2 import Bowtie2IndexNode, Bowtie2Node
@@ -23,7 +26,7 @@ from paleomix.nodes.bwa import (
     BWASampe,
     BWASamse,
 )
-from paleomix.nodes.commands import FilterCollapsedBAMNode
+from paleomix.nodes.commands import CleanupBAMNode, FilterCollapsedBAMNode
 from paleomix.nodes.mapdamage import (
     MapDamageModelNode,
     MapDamagePlotNode,
@@ -46,7 +49,8 @@ LAYOUT = {
             "{library}": {
                 "{lane}": {
                     "{shortname}": {
-                        "{read_type}.bam": "initial_bam",
+                        "{read_type}.mapped.bam": "initial_bam",
+                        "{read_type}.cleaned.bam": "cleaned_bam",
                     }
                 }
             },
@@ -243,51 +247,69 @@ def map_fastq_reads(args, layout, genome, record):
 
     options = record["Options"]
     aligner = options["Aligners"]["Program"]
-    output_file = layout["initial_bam"]
-
-    # Common mapping parameters
-    parameters = {
-        "input_file_1": record["Path"][0],
-        "input_file_2": record["Path"][1],
-        "output_file": output_file,
-        "reference": genome["Path"],
-        "mapping_options": record["Options"]["Aligners"][aligner],
-        "cleanup_options": _cleanup_options(record, layout),
-        "dependencies": [record["Task"]],
-    }
 
     if aligner == "BWA":
         algorithm = options["Aligners"][aligner]["Algorithm"]
-        parameters["threads"] = args.bwa_max_threads
+        bwa_options = options["Aligners"][aligner]
+        threads = args.bwa_max_threads
 
         if algorithm == "backtrack":
-            mapping_task_func = _build_bwa_backtrack_task
+            mapper = _build_bwa_backtrack_task(
+                input_file_1=record["Path"][0],
+                input_file_2=record["Path"][1],
+                output_file=layout["initial_bam"],
+                reference=genome["Path"],
+                threads=threads,
+                options=bwa_options,
+                dependencies=[record["Task"], *genome["Tasks"][aligner]],
+            )
         elif algorithm in ("mem", "bwasw", "mem2"):
-            parameters["algorithm"] = algorithm
-
-            mapping_task_func = BWAAlgorithmNode
-
-            # BWA-MEM2 uses a new index format
             if algorithm == "mem2":
                 aligner = "BWA-MEM2"
+
+            mapper = BWAAlgorithmNode(
+                input_file_1=record["Path"][0],
+                input_file_2=record["Path"][1],
+                output_file=layout["initial_bam"],
+                reference=genome["Path"],
+                threads=threads,
+                algorithm=algorithm,
+                options=bwa_options,
+                dependencies=[record["Task"], *genome["Tasks"][aligner]],
+            )
         else:
             raise NotImplementedError(f"BWA {algorithm} not implemented!")
     elif aligner == "Bowtie2":
-        parameters["threads"] = args.bowtie2_max_threads
-
-        mapping_task_func = Bowtie2Node
+        threads = args.bowtie2_max_threads
+        mapper = Bowtie2Node(
+            input_file_1=record["Path"][0],
+            input_file_2=record["Path"][1],
+            output_file=layout["initial_bam"],
+            reference=genome["Path"],
+            threads=threads,
+            options=options["Aligners"][aligner],
+            dependencies=[record["Task"], *genome["Tasks"][aligner]],
+        )
     else:
         raise NotImplementedError(f"Aligner {aligner!r} not supported!")
 
-    # Dependencies for genome indexing for the selected aligner
-    parameters["dependencies"].extend(genome["Tasks"][aligner])
+    mapper.mark_intermediate_files()
 
-    task = mapping_task_func(**parameters)
+    task = CleanupBAMNode(
+        in_bam=layout["initial_bam"],
+        in_reference=genome["Path"],
+        out_bam=layout["cleaned_bam"],
+        paired_end=all(record["Path"]),
+        max_threads=threads,
+        options=_cleanup_options(record, layout),
+        dependencies=(mapper,),
+    )
+
     task.mark_intermediate_files()
 
     return {
         "Type": record["Type"],
-        "Path": output_file,
+        "Path": layout["cleaned_bam"],
         "Options": record["Options"],
         "Task": task,
     }
@@ -295,14 +317,13 @@ def map_fastq_reads(args, layout, genome, record):
 
 def _build_bwa_backtrack_se_task(
     *,
-    input_file,
-    output_file,
-    reference,
-    threads,
-    dependencies,
-    mapping_options,
-    cleanup_options,
-):
+    input_file: str,
+    output_file: str,
+    reference: str,
+    threads: int,
+    options: OptionsType,
+    dependencies: Iterable[Node] = (),
+) -> Node:
     output_file_sai = swap_ext(output_file, ".sai")
 
     sai_task = BWABacktrack(
@@ -310,7 +331,7 @@ def _build_bwa_backtrack_se_task(
         output_file=output_file_sai,
         threads=threads,
         reference=reference,
-        mapping_options=mapping_options,
+        options=options,
         dependencies=dependencies,
     )
 
@@ -322,80 +343,88 @@ def _build_bwa_backtrack_se_task(
         output_file=output_file,
         reference=reference,
         threads=max(2, threads // 2),
-        cleanup_options=cleanup_options,
         dependencies=(sai_task,),
     )
 
 
 def _build_bwa_backtrack_pe_task(
     *,
-    input_file_1,
-    input_file_2,
-    output_file,
-    reference,
-    threads,
-    dependencies,
-    mapping_options,
-    cleanup_options,
-):
-    backtrack_options = {
-        "threads": threads,
-        "reference": reference,
-        "mapping_options": mapping_options,
-        "dependencies": dependencies,
-    }
+    input_file_1: str,
+    input_file_2: str,
+    output_file: str,
+    reference: str,
+    threads: int,
+    options: OptionsType,
+    dependencies: Iterable[Node] = (),
+) -> Node:
+    input_files = (input_file_1, input_file_2)
+    sai_files: list[str] = []
+    sai_nodes: list[Node] = []
 
-    output_sai_1 = swap_ext(output_file, "1.sai")
-    output_sai_2 = swap_ext(output_file, "2.sai")
+    for mate, input_file in enumerate(input_files, start=1):
+        sai_file = swap_ext(output_file, f"{mate}.sai")
+        sai_files.append(sai_file)
 
-    task_sai_1 = BWABacktrack(
-        input_file=input_file_1,
-        output_file=output_sai_1,
-        **backtrack_options,
-    )
-    task_sai_2 = BWABacktrack(
-        input_file=input_file_2,
-        output_file=output_sai_2,
-        **backtrack_options,
-    )
+        node = BWABacktrack(
+            input_file=input_file,
+            output_file=sai_file,
+            threads=threads,
+            reference=reference,
+            options=options,
+            dependencies=dependencies,
+        )
 
-    task_sai_1.mark_intermediate_files()
-    task_sai_2.mark_intermediate_files()
+        node.mark_intermediate_files()
+        sai_nodes.append(node)
 
     return BWASampe(
-        input_file_sai_1=output_sai_1,
-        input_file_sai_2=output_sai_2,
+        input_file_sai_1=sai_files[0],
+        input_file_sai_2=sai_files[1],
         input_file_fq_1=input_file_1,
         input_file_fq_2=input_file_2,
         output_file=output_file,
         reference=reference,
         threads=max(2, threads // 2),
-        cleanup_options=cleanup_options,
-        dependencies=(task_sai_1, task_sai_2),
+        dependencies=sai_nodes,
     )
 
 
-def _build_bwa_backtrack_task(input_file_1, input_file_2, mapping_options, **kwargs):
-    if not mapping_options["UseSeed"]:
-        mapping_options = dict(mapping_options)
-        mapping_options["-l"] = 2**16 - 1
+def _build_bwa_backtrack_task(
+    *,
+    input_file_1: str,
+    input_file_2: str | None,
+    output_file: str,
+    reference: str,
+    threads: int,
+    options: OptionsType,
+    dependencies: Iterable[Node] = (),
+) -> Node:
+    if not options["UseSeed"]:
+        options = dict(options)
+        options["-l"] = 2**16 - 1
 
     if input_file_2 is None:
         return _build_bwa_backtrack_se_task(
             input_file=input_file_1,
-            mapping_options=mapping_options,
-            **kwargs,
+            output_file=output_file,
+            reference=reference,
+            threads=threads,
+            options=options,
+            dependencies=dependencies,
         )
     else:
         return _build_bwa_backtrack_pe_task(
             input_file_1=input_file_1,
             input_file_2=input_file_2,
-            mapping_options=mapping_options,
-            **kwargs,
+            output_file=output_file,
+            reference=reference,
+            threads=threads,
+            options=options,
+            dependencies=dependencies,
         )
 
 
-def _cleanup_options(record, layout):
+def _cleanup_options(record, layout: Layout) -> OptionsType:
     aligner = record["Options"]["Aligners"]["Program"]
     aligner_options = record["Options"]["Aligners"][aligner]
     platform = record["Options"]["Platform"]
@@ -404,9 +433,7 @@ def _cleanup_options(record, layout):
     library = layout.get_field("library")
     barcode = layout.get_field("lane")
 
-    options = {
-        # Add mate-score tag required by `samtools markdup`
-        "--add-mate-score": None,
+    options: OptionsType = {
         "--rg-id": library,
         "--rg": [
             f"SM:{sample}",
