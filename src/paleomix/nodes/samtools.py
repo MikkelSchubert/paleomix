@@ -344,6 +344,32 @@ def merge_bam_files_command(input_files: Iterable[str]) -> AtomicCmd:
     return merge
 
 
+def sam_to_bam_command(
+    *,
+    stdin: AtomicCmd,
+    out_bam: str,
+    max_threads: int = 1,
+) -> AtomicCmd:
+    if max_threads < 1:
+        raise ValueError(f"invalid argument {max_threads=}")
+
+    return AtomicCmd(
+        [
+            "samtools",
+            "view",
+            # BAMs at compression level 1 are about 5% larger, which is acceptable for
+            # intermediate files, but are compressed 2.5x faster than default level 6
+            "-1",
+            "-@",
+            max_threads,
+            "-",
+        ],
+        stdin=stdin,
+        stdout=out_bam,
+        requirements=[SAMTOOLS_VERSION],
+    )
+
+
 def _get_number_of_threads(options: OptionsType | None, default: int = 1) -> int:
     if options is None:
         return default

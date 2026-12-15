@@ -18,8 +18,8 @@ from paleomix.node import CommandNode, Node, NodeError
 from paleomix.nodes.bwa import (
     get_max_threads,
     get_node_description,
-    new_cleanup_command,
 )
+from paleomix.nodes.samtools import sam_to_bam_command
 
 BOWTIE2_VERSION = versions.Requirement(
     call=("bowtie2", "--version"),
@@ -57,15 +57,9 @@ class Bowtie2Node(CommandNode):
         output_file: str,
         reference: str,
         threads: int = 2,
-        mapping_options: OptionsType | None = None,
-        cleanup_options: OptionsType | None = None,
+        options: OptionsType | None = None,
         dependencies: Iterable[Node] = (),
     ) -> None:
-        if cleanup_options is None:
-            cleanup_options = {}
-        if mapping_options is None:
-            mapping_options = {}
-
         aln = AtomicCmd(
             ["bowtie2"],
             extra_files=_reference_files(reference, iotype=InputFile),
@@ -91,17 +85,14 @@ class Bowtie2Node(CommandNode):
             )
 
         aln.merge_options(
-            user_options=mapping_options,
+            user_options=options,
             fixed_options=fixed_options,
         )
 
-        cleanup = new_cleanup_command(
+        convert = sam_to_bam_command(
             stdin=aln,
-            in_reference=reference,
             out_bam=output_file,
             max_threads=threads,
-            paired_end=bool(input_file_1 and input_file_2),
-            options=cleanup_options,
         )
 
         description = get_node_description(
@@ -113,7 +104,7 @@ class Bowtie2Node(CommandNode):
 
         CommandNode.__init__(
             self,
-            command=ParallelCmds([aln, cleanup]),
+            command=ParallelCmds([aln, convert]),
             description=description,
             threads=threads,
             dependencies=dependencies,

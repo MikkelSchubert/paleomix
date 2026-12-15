@@ -191,7 +191,10 @@ def _build_wrapper_command(args: argparse.Namespace) -> list[str]:
     return command.to_call("%(TEMP_DIR)s")
 
 
-def _distribute_threads(nthreads: int) -> dict[str, int]:
+def _distribute_threads(*, nthreads: int, calculate_md_tags: bool) -> dict[str, int]:
+    if not calculate_md_tags:
+        return {"sort": nthreads}
+
     nthreads = max(2, nthreads)
     # FIXME: More benchmarks needed
     # Sort performance caps out at 3 threads for a while
@@ -210,7 +213,7 @@ def _distribute_threads(nthreads: int) -> dict[str, int]:
 def _samtools_command(
     tool: str,
     *args: str,
-    level: int = 6,
+    level: int = 0,
     threads: int = 1,
 ) -> list[str]:
     command: list[str] = [
@@ -236,23 +239,22 @@ def _run_cleanup_pipeline(args: argparse.Namespace) -> int:
     commands: list[list[str]] = []
     procs: list[processes.RegisteredPopen] = []
 
-    threads = _distribute_threads(args.max_threads)
+    threads = _distribute_threads(
+        nthreads=args.max_threads,
+        calculate_md_tags=args.calculate_md_tags,
+    )
 
     try:
         if args.alt_optimize:
+            # bwa-postalt.js only supports SAM input
+            commands.append(["samtools", "view", "-h", "--no-PG", "-"])
             # Optimize alignments against ALT sequences
             # https://github.com/lh3/bwa/blob/master/bwakit/bwa-postalt.js
             commands.append(["bwa-postalt.js", f"{args.fasta}.alt"])
 
         if args.paired_end:
-            fixmate_args = ["fixmate"]
-            if args.add_mate_score:
-                fixmate_args.append("-m")
-
-            fixmate_args.extend("--")
-
             # Convert input to (uncompressed) BAM and fix mate information for PE reads
-            commands.append(_samtools_command(*fixmate_args, level=0))
+            commands.append(_samtools_command("fixmate", "-m", "-", "-"))
 
         # Cleanup / filter reads. Must be done after 'fixmate', as BWA may produce
         # hits where the mate-unmapped flag is incorrect, which 'fixmate' fixes.
@@ -261,14 +263,25 @@ def _run_cleanup_pipeline(args: argparse.Namespace) -> int:
         # Sort by coordinates and output uncompressed BAM
         commands.append(
             _samtools_command(
-                "sort", "-T", args.temp_prefix, level=0, threads=threads["sort"]
+                "sort",
+                "-T",
+                args.temp_prefix,
+                threads=threads["sort"],
+                level=0 if args.calculate_md_tags else 1,
             )
         )
 
-        # Update NM and MD tags; output compressed BAM to stdout
-        commands.append(
-            _samtools_command("calmd", "-", args.fasta, threads=threads["calmd"])
-        )
+        # Update NM and MD tags
+        if args.calculate_md_tags:
+            commands.append(
+                _samtools_command(
+                    "calmd",
+                    "-",
+                    args.fasta,
+                    threads=threads["calmd"],
+                    level=1,
+                )
+            )
 
         last_out = sys.stdin.buffer
         for cmd in commands:
@@ -341,15 +354,15 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--paired-end",
         default=False,
         action="store_true",
-        help="If enabled, additional processing of PE reads is carried out, including "
-        "updating of mate information [Default: off]",
+        help="Carry out additional processing of PE reads, including updating of mate "
+        "information and the addition of mate-score tags [Default: off]",
     )
     group.add_argument(
-        "--add-mate-score",
+        "--calculate-md-tags",
         default=False,
         action="store_true",
-        help="If enabled, the -m flag is passed to 'fixmate' and mate-score tags are "
-        "added to reads [Default: off]",
+        help="Add/update MD and NM tags. This is pointless if the final alignments are "
+        "to be saved as CRAM files",
     )
     group.add_argument(
         "--alt-optimize",
@@ -409,5 +422,5 @@ def main(argv: list[str]) -> int:
     elif args.command:
         raise NotImplementedError(f"Unexpected command {args.command!r}")
 
-    sys.stderr.write("Reading SAM file from STDIN\n")
+    sys.stderr.write("Reading SAM/BAM file from STDIN\n")
     return _run_cleanup_pipeline(args)

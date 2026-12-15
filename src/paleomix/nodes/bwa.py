@@ -12,7 +12,6 @@ from paleomix.common import versions
 from paleomix.common.command import (
     AtomicCmd,
     AtomicFileTypes,
-    Executable,
     InputFile,
     OptionsType,
     OutputFile,
@@ -21,8 +20,7 @@ from paleomix.common.command import (
 )
 from paleomix.common.fileutils import PathTypes, describe_paired_files
 from paleomix.node import CommandNode, Node
-from paleomix.nodes.samtools import SAMTOOLS_VERSION
-from paleomix.tools import factory
+from paleomix.nodes.samtools import sam_to_bam_command
 
 # Index files used by BWA and BWA-MEM2 respectively
 BWA_INDEX_EXT = (".amb", ".ann", ".bwt", ".pac", ".sa")
@@ -94,7 +92,7 @@ class BWABacktrack(CommandNode):
         output_file: str,
         reference: str,
         threads: int = 1,
-        mapping_options: OptionsType | None = None,
+        options: OptionsType | None = None,
         dependencies: Iterable[Node] = (),
     ) -> None:
         threads = get_max_threads(reference, threads)
@@ -105,7 +103,7 @@ class BWABacktrack(CommandNode):
         )
 
         command.merge_options(
-            user_options=mapping_options,
+            user_options=options,
             fixed_options={"-t": threads},
         )
 
@@ -131,15 +129,9 @@ class BWASamse(CommandNode):
         output_file: str,
         reference: str,
         threads: int = 1,
-        mapping_options: OptionsType | None = None,
-        cleanup_options: OptionsType | None = None,
+        options: OptionsType | None = None,
         dependencies: Iterable[Node] = (),
     ) -> None:
-        if cleanup_options is None:
-            cleanup_options = {}
-        if mapping_options is None:
-            mapping_options = {}
-
         samse = _new_bwa_command(
             (
                 "bwa",
@@ -152,19 +144,17 @@ class BWASamse(CommandNode):
             stdout=AtomicCmd.PIPE,
         )
 
-        samse.append_options(mapping_options)
+        samse.append_options(options)
 
-        cleanup = new_cleanup_command(
+        convert = sam_to_bam_command(
             stdin=samse,
-            in_reference=reference,
             out_bam=output_file,
             max_threads=threads,
-            options=cleanup_options,
         )
 
         CommandNode.__init__(
             self,
-            command=ParallelCmds([samse, cleanup]),
+            command=ParallelCmds([samse, convert]),
             description=get_node_description(
                 name="BWA samse",
                 input_files_1=input_file_fq,
@@ -186,15 +176,9 @@ class BWASampe(CommandNode):
         output_file: str,
         reference: str,
         threads: int = 1,
-        mapping_options: OptionsType | None = None,
-        cleanup_options: OptionsType | None = None,
+        options: OptionsType | None = None,
         dependencies: Iterable[Node] = (),
     ) -> None:
-        if cleanup_options is None:
-            cleanup_options = {}
-        if mapping_options is None:
-            mapping_options = {}
-
         sampe = _new_bwa_command(
             (
                 "bwa",
@@ -209,20 +193,17 @@ class BWASampe(CommandNode):
             stdout=AtomicCmd.PIPE,
         )
 
-        sampe.append_options(mapping_options)
+        sampe.append_options(options)
 
-        cleanup = new_cleanup_command(
+        convert = sam_to_bam_command(
             stdin=sampe,
-            in_reference=reference,
             out_bam=output_file,
             max_threads=threads,
-            paired_end=True,
-            options=cleanup_options,
         )
 
         CommandNode.__init__(
             self,
-            command=ParallelCmds([sampe, cleanup]),
+            command=ParallelCmds([sampe, convert]),
             description=get_node_description(
                 name="BWA sampe",
                 input_files_1=input_file_fq_1,
@@ -245,15 +226,9 @@ class BWAAlgorithmNode(CommandNode):
         threads: int = 1,
         algorithm: Literal["mem", "bwasw", "mem2"] = "mem",
         alt_aware: bool = False,
-        alt_optimize: bool = False,
-        mapping_options: OptionsType | None = None,
-        cleanup_options: OptionsType | None = None,
+        options: OptionsType | None = None,
         dependencies: Iterable[Node] = (),
     ) -> None:
-        if cleanup_options is None:
-            cleanup_options = {}
-        if mapping_options is None:
-            mapping_options = {}
 
         if algorithm in ("mem", "bwasw"):
             aln_call = ("bwa", algorithm)
@@ -274,7 +249,7 @@ class BWAAlgorithmNode(CommandNode):
             stdout=AtomicCmd.PIPE,
         )
 
-        if alt_aware or alt_optimize:
+        if alt_aware:
             if algorithm == "bwasw":
                 raise NotImplementedError("bwasw is not ALT aware")
 
@@ -283,7 +258,7 @@ class BWAAlgorithmNode(CommandNode):
         threads = get_max_threads(reference, threads)
 
         aln.merge_options(
-            user_options=mapping_options,
+            user_options=options,
             fixed_options={
                 "-t": threads,
                 # Mark alternative hits as secondary; required by e.g. Picard
@@ -296,20 +271,15 @@ class BWAAlgorithmNode(CommandNode):
         if input_file_2:
             aln.append(InputFile(input_file_2))
 
-        cleanup = new_cleanup_command(
+        convert = sam_to_bam_command(
             stdin=aln,
-            in_reference=reference,
             out_bam=output_file,
             max_threads=threads,
-            paired_end=bool(input_file_1 and input_file_2),
-            alt_aware=alt_aware,
-            alt_optimize=alt_optimize,
-            options=cleanup_options,
         )
 
         CommandNode.__init__(
             self,
-            command=ParallelCmds([aln, cleanup]),
+            command=ParallelCmds([aln, convert]),
             description=get_node_description(
                 name=f"BWA {algorithm}",
                 input_files_1=input_file_1,
@@ -319,52 +289,6 @@ class BWAAlgorithmNode(CommandNode):
             threads=threads,
             dependencies=dependencies,
         )
-
-
-def new_cleanup_command(
-    *,
-    stdin: AtomicCmd,
-    in_reference: str,
-    out_bam: str,
-    max_threads: int = 1,
-    paired_end: bool = False,
-    alt_aware: bool = False,
-    alt_optimize: bool = False,
-    options: OptionsType | None = None,
-) -> AtomicCmd:
-    convert = factory.new(
-        "cleanup",
-        stdin=stdin,
-        stdout=out_bam,
-        requirements=[
-            SAMTOOLS_VERSION,
-        ],
-    )
-
-    fixed_options: OptionsType = {
-        "--fasta": InputFile(in_reference),
-        "--temp-prefix": TempOutputFile("bam_cleanup"),
-    }
-
-    if max_threads > 1:
-        fixed_options["--max-threads"] = max_threads
-
-    if paired_end:
-        fixed_options["--paired-end"] = None
-
-    if alt_aware or alt_optimize:
-        convert.add_extra_files([InputFile(f"{in_reference}.alt")])
-
-    if alt_optimize:
-        fixed_options["--alt-optimize"] = None
-        convert.add_extra_files([Executable("bwa-postalt.js")])
-
-    convert.merge_options(
-        user_options=options,
-        fixed_options=fixed_options,
-    )
-
-    return convert
 
 
 def _new_bwa_command(
